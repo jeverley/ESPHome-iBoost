@@ -1,0 +1,107 @@
+# Shared iBoost configuration. A board file sets the pin substitutions and includes this.
+# Radio settings match the register values of the original firmware.
+
+spi:
+  clk_pin: ${clk_pin}
+  mosi_pin: ${mosi_pin}
+  miso_pin: ${miso_pin}
+
+cc1101:
+  - id: iboost_radio
+    cs_pin: ${cs_pin}
+    gdo0_pin: ${gdo0_pin}
+    # The iboost component sets the frequency, with any tuning correction on top
+    frequency: 868.3MHz
+    output_power: 10
+    modulation_type: 2-FSK
+    symbol_rate: 99975
+    fsk_deviation: 47.6kHz
+    filter_bandwidth: 325kHz
+    if_frequency: 203.125kHz
+    channel: 0
+    channel_spacing: 200kHz
+    sync_mode: 30/32
+    # 4 preamble bytes
+    num_preamble: 2
+    sync1: 0xD3
+    sync0: 0x91
+    packet_mode: true
+    # 0 selects variable length packets, with the length in the first byte
+    packet_length: 0
+    crc_enable: true
+    whitening: false
+    foc_bs_cs_gate: false
+    foc_pre_k: 4K
+    foc_post_k: K/2
+    foc_limit: BW/8
+    bs_pre_ki: KI
+    bs_pre_kp: 2KP
+    bs_post_ki: KI/2
+    bs_post_kp: KP
+    bs_limit: Disabled
+    magn_target: 42dB
+    max_lna_gain: Default
+    max_dvga_gain: "-3"
+    lna_priority: false
+    carrier_sense_abs_thr: 0
+    hyst_level: Medium
+    wait_time: "32"
+    filter_length_fsk_msk: "32"
+
+iboost:
+  id: iboost_hub
+  cc1101_id: iboost_radio
+  # Set auto_tune: false to keep the radio exactly on the frequency below
+  frequency: 868.3MHz
+  auto_tune: true
+
+sensor:
+  - platform: iboost
+    heating_import:
+      name: Import
+    heating_power:
+      name: Power
+    heating_today:
+      name: Today
+    heating_yesterday:
+      name: Yesterday
+    heating_last_7:
+      name: Last 7 days
+    heating_last_28:
+      name: Last 28 days
+    heating_last_gt:
+      name: Total
+    heating_boost_time:
+      name: Boost time remaining
+    signal_lqi:
+      name: Signal LQI
+    signal_rssi:
+      name: Signal strength
+    frequency_offset:
+      name: Frequency offset
+    frequency_correction:
+      name: Frequency correction
+
+text_sensor:
+  - platform: iboost
+    heating_mode:
+      name: Mode
+    heating_warn:
+      name: Warning
+
+button:
+  - platform: iboost
+    boost:
+      name: Boost
+    cancel_boost:
+      name: Cancel boost
+
+number:
+  - platform: iboost
+    boost_time:
+      name: Boost time
+
+switch:
+  - platform: iboost
+    inhibit:
+      name: Inhibit
