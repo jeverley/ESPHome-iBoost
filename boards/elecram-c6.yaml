@@ -1,0 +1,59 @@
+# Elecram sub-GHz 855-925 MHz bridge (ESP32-C6 with CC1101). Every radio pin is wired on the
+# board, so there is nothing to solder. Flash over the USB-C port.
+
+substitutions:
+  name: iboost
+  friendly_name: iBoost
+  clk_pin: GPIO6
+  mosi_pin: GPIO7
+  miso_pin: GPIO2
+  cs_pin: GPIO18
+  gdo0_pin: GPIO15
+  led_pin: GPIO19
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  variant: esp32c6
+  framework:
+    type: esp-idf
+
+external_components:
+  - source: github://jeverley/esphome-iboost@main
+    components: [iboost]
+
+packages:
+  iboost: !include ../common/iboost.yaml
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+
+captive_portal:
+
+# Blinks the board's LED for each packet received
+output:
+  - platform: gpio
+    id: activity_led
+    pin: ${led_pin}
+
+cc1101:
+  - id: !extend iboost_radio
+    on_packet:
+      then:
+        - output.turn_on: activity_led
+        - delay: 200ms
+        - output.turn_off: activity_led

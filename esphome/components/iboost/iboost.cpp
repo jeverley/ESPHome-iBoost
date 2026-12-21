@@ -1,472 +1,354 @@
-/*************************************************************************************************
+// ESPHome component for the Marlec iBoost+ solar immersion controller.
+// Based on the original work by JNSwanson, MIT License, Copyright (c) 2023 JNSwanson.
 
- ________    ______    _______    ____  ____                                 
-|_   __  | .' ____ \  |_   __ \  |_   ||   _|                                
-  | |_ \_| | (___ \_|   | |__) |   | |__| |     .--.    _ .--..--.    .---.  
-  |  _| _   _.____`.    |  ___/    |  __  |   / .'`\ \ [ `.-. .-. |  / /__\\ 
- _| |__/ | | \____) |  _| |_      _| |  | |_  | \__. |  | | | | | |  | \__., 
-|________|  \______.' |_____|    |____||____|  '.__.'  [___||__||__]  '.__.' 
-                                                                             
-              _    ______                                _                   
-             (_)  |_   _ \                              / |_                 
-             __     | |_) |    .--.     .--.    .--.   `| |-'                
-            [  |    |  __'.  / .'`\ \ / .'`\ \ ( (`\]   | |                  
-             | |   _| |__) | | \__. | | \__. |  `'.'.   | |,                 
-            [___] |_______/   '.__.'   '.__.'  [\__) )  \__/                 
-                                                                             
-                                                                             
-
-MIT License
-
-Copyright (c) 2023 JNSwanson
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-*************************************************************************************************/
 #include "iboost.h"
 
+#include <cmath>
+#include <cstring>
+
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
-namespace esphome {
-    namespace iboost {
+namespace esphome::iboost {
 
+static const char *const TAG = "iboost";
 
+// Packet types, the third byte of every packet
+static const uint8_t PACKET_SENDER = 0x01;
+static const uint8_t PACKET_BUDDY = 0x21;
+static const uint8_t PACKET_IBOOST = 0x22;
 
-        enum { // codes for the various requests and responses
-            SAVED_TODAY = 0xCA,
-                SAVED_YESTERDAY = 0xCB,
-                SAVED_LAST_7 = 0xCC,
-                SAVED_LAST_28 = 0xCD,
-                SAVED_TOTAL = 0xCE
-        };
+static const uint8_t SENDER_PACKET_LENGTH = 44;
+static const uint8_t BUDDY_PACKET_LENGTH = 29;
+static const uint8_t IBOOST_MIN_LENGTH = 29;
+static const uint8_t SENDER_FLAG_BATTERY_LOW = 0x02;
 
-        enum { // packet types
-            PACKET_SENDER = 0x01,
-                PACKET_BUDDY = 0x21,
-                PACKET_IBOOST = 0x22
-        };
+// Each request asks for one saved-energy figure; the iBoost answers with the same code
+static const uint8_t SAVED_TODAY = 0xCA;
+static const uint8_t SAVED_YESTERDAY = 0xCB;
+static const uint8_t SAVED_LAST_7 = 0xCC;
+static const uint8_t SAVED_LAST_28 = 0xCD;
+static const uint8_t SAVED_TOTAL = 0xCE;
 
-        enum {
-            RXSTATE_WAIT_FOR_PACKET,
-            RXSTATE_PROCESS_PACKET,
-            RXSTATE_PUBLISH_RESULTS,
-        }
-        rxState;
+static const uint32_t PING_INTERVAL_MS = 10000;
+// Requests go out in the quiet gap one to two seconds after the last packet heard, as the
+// original firmware does, so they do not talk over the sender or the iBoost
+static const uint32_t REQUEST_GAP_MIN_MS = 1000;
+static const uint32_t REQUEST_GAP_MAX_MS = 2000;
 
-        long today, yesterday, last7, last28, total;
+static const uint8_t TUNE_SAMPLES = 16;
+// One step of the radio's frequency estimate is about 1.6 kHz, so smaller means are noise
+static const float TUNE_DEADBAND_HZ = 2000.0f;
+// Beyond this the module is faulty or tuned to the wrong band, and chasing it would make things worse
+static const float TUNE_MAX_CORRECTION_HZ = 100000.0f;
 
-        esphome::cc1101::CC1101 radio(D8, D2);
+static int16_t read_le16(const uint8_t *data) { return static_cast<int16_t>(data[0] | (data[1] << 8)); }
 
-        // used for the periodic pings see below
-        uint32_t pingTimer;
-        // used for LED blinking when we receive a packet
-        uint32_t ledTimer;
+static int32_t read_le32(const uint8_t *data) {
+  return static_cast<int32_t>(static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8) |
+                              (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24));
+}
 
-        uint32_t rxTimer;
+static const char *packet_type_name(uint8_t type) {
+  switch (type) {
+    case PACKET_SENDER:
+      return "sender";
+    case PACKET_BUDDY:
+      return "buddy";
+    case PACKET_IBOOST:
+      return "iBoost";
+    default:
+      return "unknown";
+  }
+}
 
-        //static uint8_t txStart[] = {CC1101_SIDLE, CC1101_TXFIFO, CC1101_AGCCTRL0};
-        // Sized to fit the 44-byte SENDER frame used by the inhibit override
-        // alongside the existing 29-byte BUDDY frame.
-        uint8_t txBuf[64];
-        uint8_t request;
-        bool boostRequest;
-        // When true, every received SENDER (0x01) packet is immediately echoed
-        // back with all-zero ADC sample bytes so the iBoost main unit's most-
-        // recent "current at meter" reading is zero and it stops diverting.
-        // Toggled at runtime via set_inhibit() (typically from a template
-        // switch in YAML).
-        bool inhibitActive = false;
-        uint8_t address[2]; // this is the address of the sender
-        uint8_t addressLQI, rxLQI; // signal strength test 
-        bool addressValid;
+void IBoost::setup() {
+  this->pref_ = global_preferences->make_preference<float>(fnv1_hash("iboost_frequency_correction"));
+  float saved;
+  if (this->auto_tune_ && this->pref_.load(&saved) && std::isfinite(saved) &&
+      std::fabs(saved) <= TUNE_MAX_CORRECTION_HZ) {
+    this->correction_ = saved;
+  }
+  this->apply_frequency_();
+}
 
-        byte packet[MAX_PACKET_LEN];
-        byte pkt_size;
-        short heating;
-        long p1, p2;
-        char pbuf[32];
-        byte boostTime;
-        bool waterHeating, cylinderHot, batteryLow, overheat;
+void IBoost::dump_config() {
+  ESP_LOGCONFIG(TAG,
+                "iBoost:\n"
+                "  Frequency: %.3f MHz\n"
+                "  Automatic tuning: %s\n"
+                "  Frequency correction: %.0f Hz",
+                this->frequency_ / 1e6f, YESNO(this->auto_tune_), this->correction_);
+}
 
-        void iBoost::setup() {
-            // Initialize text sensors
-            if (heating_mode != nullptr) {
-                heating_mode -> publish_state("Initializing...");
-            }
-            if (heating_warn != nullptr) {
-                heating_warn -> publish_state("No Warnings");
-            }
+void IBoost::loop() {
+  if (this->correction_pending_) {
+    this->correction_pending_ = false;
+    this->apply_frequency_();
+  }
 
-            // Initialize numeric sensors
-            if (heating_import) heating_import -> publish_state(0);
-            if (heating_power) heating_power -> publish_state(0);
-            if (heating_today) heating_today -> publish_state(0);
-            if (heating_yesterday) heating_yesterday -> publish_state(0);
-            if (heating_last_7) heating_last_7 -> publish_state(0);
-            if (heating_last_28) heating_last_28 -> publish_state(0);
-            if (heating_last_gt) heating_last_gt -> publish_state(0);
-            if (heating_boost_time) heating_boost_time -> publish_state(0);
+  if (this->inhibit_pending_) {
+    this->inhibit_pending_ = false;
+    this->transmit_(this->inhibit_packet_, sizeof(this->inhibit_packet_), "inhibit");
+  }
 
-            addressLQI = 255; // set received LQI to lowest value
-            addressValid = false;
-            SPI.begin();
-            Serial.println("SPI OK");
-            ESP_LOGW(TAG, "SPI OK");
-            radio.reset();
-            Serial.println("RadioReset");
-            radio.begin(868.300e6); // Freq=868.3Mhz. Do not forget the "e6"
-            Serial.println("RadioReg");
-            radio.setMaxPktSize(61);
-            Serial.println("RadioReg");
-            radio.writeRegister(CC1101_FREQ2, 0x21); // 868.300MHz  (868300000 <<16)/26000000
-            Serial.println("RadioReg");
-            radio.writeRegister(CC1101_FREQ1, 0x65);
-            radio.writeRegister(CC1101_FREQ0, 0x6a);
-            radio.writeRegister(CC1101_FSCTRL1, 0x08); // fif=203.125kHz
-            radio.writeRegister(CC1101_FSCTRL0, 0x00); // No offset
-            radio.writeRegister(CC1101_MDMCFG4, 0x5B); // CHANBW_E = 1 CHANBW_M=1 BWchannel =325kHz   DRATE_E=11
-            radio.writeRegister(CC1101_MDMCFG3, 0xF8); // DRATE_M=248 RDATA=99.975kBaud
-            radio.writeRegister(CC1101_MDMCFG2, 0x03); // Disable digital DC blocking filter before demodulator enabled. MOD_FORMAT=000 (2-FSK) Manchester Coding disabled Combined sync-word qualifier mode = 30/32 sync word bits detected
-            radio.writeRegister(CC1101_MDMCFG1, 0x22); // Forward error correction disabled 4 preamble bytes transmitted CHANSPC_E=2
-            radio.writeRegister(CC1101_MDMCFG0, 0xF8); // CHANSPC_M=248 200kHz channel spacing
-            radio.writeRegister(CC1101_CHANNR, 0x00); // The 8-bit unsigned channel number, which is multiplied by the channel spacing setting and added to the base frequency.
-            radio.writeRegister(CC1101_DEVIATN, 0x47); // DEVIATION_E=4 DEVIATION_M=7 ±47.607 kHz deviation
-            radio.writeRegister(CC1101_FREND1, 0xB6); // Adjusts RX RF device
-            radio.writeRegister(CC1101_FREND0, 0x10); // Adjusts TX RF device
-            radio.writeRegister(CC1101_MCSM0, 0x18); // Calibrates whngoing from IDLE to RX or TX (or FSTXON) PO_TIMEOUT 149-155uS Pin control disabled XOSC off in sleep mode
-            //radio.writeRegister(CC1101_MCSM1, 0x00); // Channel clear = always Return to idle after packet reception Return to idle after transmission
-            radio.writeRegister(CC1101_FOCCFG, 0x1D); // The frequency compensation loop gain to be used before a sync word is detected = 4K The frequency compensation loop gain to be used after a sync word is Detected = K/2 The saturation point for the frequency offset compensation algorithm = ±BWchannel /8
-            radio.writeRegister(CC1101_BSCFG, 0x1C); // The clock recovery feedback loop integral gain to be used before a sync word is detected = KI The clock recovery feedback loop proportional gain to be used before a sync word is detected = 2KP The clock recovery feedback loop integral gain to be used after a sync word is Detected = KI/2 The clock recovery feedback loop proportional gain to be used after a sync word is detected = KP The saturation point for the data rate offset compensation algorithm = ±0 (No data rate offset compensation performed)
-            radio.writeRegister(CC1101_AGCCTRL2, 0xC7); // The 3 highest DVGA gain settings can not be used. Maximum allowable LNA + LNA 2 gain relative to the maximum possible gain. Target value for the averaged amplitude from the digital channel filter = 42dB
-            radio.writeRegister(CC1101_AGCCTRL1, 0x00); // LNA 2 gain is decreased to minimum before decreasing LNA gain Relative carrier sense threshold disabled Sets the absolute RSSI threshold for asserting carrier sense to MAGN_TARGET
-            radio.writeRegister(CC1101_AGCCTRL0, 0xB2); // Sets the level of hysteresis on the magnitude deviation (internal AGC signal that determine gain changes) to Medium hysteresis, medium asymmetric dead zone, medium gain Sets the number of channel filter samples from a gain adjustment has been made until the AGC algorithm starts accumulating new samples to 32 samples AGC gain never frozen
-            radio.writeRegister(CC1101_FSCAL3, 0xEA); // Detailed calibration
-            radio.writeRegister(CC1101_FSCAL2, 0x2A); //
-            radio.writeRegister(CC1101_FSCAL1, 0x00); //
-            radio.writeRegister(CC1101_FSCAL0, 0x1F); //
-            radio.writeRegister(CC1101_FSTEST, 0x59); // Test register
-            radio.writeRegister(CC1101_TEST2, 0x81); // Values to be used from SmartRF software
-            radio.writeRegister(CC1101_TEST1, 0x35); //
-            radio.writeRegister(CC1101_TEST0, 0x09); //
-            radio.writeRegister(CC1101_IOCFG2, 0x0B); // Active High Serial Clock
-            radio.writeRegister(CC1101_IOCFG0, 0x46); // Analog temperature sensor disabled Active High Asserts when sync word has been sent / received, and de-asserts at the end of the packet
-            radio.writeRegister(CC1101_PKTCTRL1, 0x04); // Sync word is always accepted Automatic flush of RX FIFO when CRC is not OK disabled Two status bytes will be appended to the payload of the packet. The status bytes contain RSSI and LQI values, as well as CRC OK. No address checkof received packages.
-            radio.writeRegister(CC1101_PKTCTRL0, 0x05); // Data whitening off Normal mode, use FIFOs for RX and TX CRC calculation in TX and CRC check in RX enabled Variable packet length mode. Packet length configured by the first byte after sync word
-            radio.writeRegister(CC1101_ADDR, 0x00); // Address used for packet filtration. Optional broadcast addresses are 0 (0x00) and 255 (0xFF).
-            static uint8_t paTable[] = {
-                0xC6,
-                0x39,
-                0x3A,
-                0x3B,
-                0x3C,
-                0x3D,
-                0x3E,
-                0x3F
-            };
-            radio.writeBurstRegister(CC1101_PATABLE, paTable, sizeof(paTable));
+  if (!this->address_valid_)
+    return;
+  const uint32_t now = millis();
+  if (now - this->ping_ms_ <= PING_INTERVAL_MS && !this->boost_pending_)
+    return;
+  const uint32_t since_rx = now - this->rx_ms_;
+  if (since_rx <= REQUEST_GAP_MIN_MS || since_rx >= REQUEST_GAP_MAX_MS)
+    return;
+  this->send_request_();
+  this->ping_ms_ = now;
+}
 
-            radio.strobe(CC1101_SIDLE); //
-            radio.strobe(CC1101_SPWD); //
+void IBoost::send_request_() {
+  if (this->request_ < SAVED_TODAY || this->request_ > SAVED_TOTAL)
+    this->request_ = SAVED_TODAY;
 
-            Serial.println("Radio OK");
-            radio.setRXstate(); // Set the current state to RX : listening for RF packets
-            Serial.println("Radio RX OK");
-            // LED setup. It is importand as we can use the module without serial terminal
-            pinMode(LED_BUILTIN, OUTPUT);
-            Serial.println("Setup Finished");
-            ESP_LOGW(TAG, "Setup Finished");
-        }
+  uint8_t packet[BUDDY_PACKET_LENGTH]{};
+  packet[0] = this->address_[0];
+  packet[1] = this->address_[1];
+  packet[2] = PACKET_BUDDY;
+  packet[3] = 0x08;
+  packet[4] = 0x92;
+  packet[5] = 0x07;
+  packet[8] = 0x24;
+  packet[10] = 0xA0;
+  packet[11] = 0xA0;
+  packet[12] = this->request_;
+  packet[14] = 0xA0;
+  packet[15] = 0xA0;
+  packet[16] = 0xC8;
+  if (this->boost_pending_) {
+    packet[3] = 0x18;
+    packet[17] = this->boost_request_minutes_;
+    this->boost_pending_ = false;
+    ESP_LOGI(TAG, "Requesting a boost of %u minutes", this->boost_request_minutes_);
+  }
+  this->transmit_(packet, sizeof(packet), "request");
+  this->request_++;
+}
 
-        void iBoost::boost(uint8_t boost_time) {
-            boostTime = boost_time;
-            boostRequest = true;
-        }
+void IBoost::transmit_(const uint8_t *data, size_t len, const char *what) {
+  cc1101::CC1101Error error = this->radio_->transmit_packet(data, len);
+  if (error != cc1101::CC1101Error::NONE) {
+    ESP_LOGW(TAG, "Failed to send %s packet (error %d)", what, static_cast<int>(error));
+  } else {
+    ESP_LOGV(TAG, "Sent %s packet", what);
+  }
+}
 
-        void iBoost::set_inhibit(bool v) {
-            inhibitActive = v;
-            ESP_LOGI(TAG, "Inhibit %s",
-                     v ? "ENABLED — will spoof zero-magnitude SENDER packets"
-                       : "disabled");
-        }
+void IBoost::boost(uint8_t minutes) {
+  this->boost_request_minutes_ = minutes;
+  this->boost_pending_ = true;
+  if (!this->address_valid_)
+    ESP_LOGW(TAG, "Boost queued, but no sender heard yet to address it with");
+}
 
-        void iBoost::update() {
-            //Serial.println("Update ****");
-            if (heating_warn -> has_state()) {
-                if (batteryLow)
-                    heating_warn -> publish_state("Sender Battery LOW");
-                else
-                    heating_warn -> publish_state("");
-            }
-        }
+void IBoost::set_inhibit(bool inhibit) {
+  this->inhibit_ = inhibit;
+  ESP_LOGI(TAG, "Inhibit %s", inhibit ? "on, sender readings will be answered with zero current" : "off");
+}
 
-        void iBoost::loop() {
+void IBoost::on_packet(const std::vector<uint8_t> &packet, float freq_offset, float rssi, uint8_t lqi) {
+  if (packet.size() < 4)
+    return;
+  const uint8_t type = packet[2];
+  const size_t size = packet.size();
+  this->rx_ms_ = millis();
+  ESP_LOGD(TAG, "Packet from %s, address %02X%02X, length %u, RSSI %.0f dBm, LQI %u, offset %.0f Hz",
+           packet_type_name(type), packet[0], packet[1], static_cast<unsigned>(size), rssi, lqi, freq_offset);
 
-            // Turn on the LED for 200ms without blocking the loop.
-            // The Buildin LED on NodeMCU is ON when LOW
-            digitalWrite(LED_BUILTIN, millis() - ledTimer > 200);
+#ifdef USE_SENSOR
+  if (this->signal_lqi_sensor_ != nullptr)
+    this->signal_lqi_sensor_->publish_state(lqi);
+  if (this->signal_rssi_sensor_ != nullptr)
+    this->signal_rssi_sensor_->publish_state(rssi);
+  if (this->frequency_offset_sensor_ != nullptr)
+    this->frequency_offset_sensor_->publish_state(freq_offset);
+#endif
 
-            if (addressValid) {
-                if ((millis() - pingTimer > 10000) || boostRequest) { // ping every 10sec
-                    if ((millis() - rxTimer) > 1000 && (millis() - rxTimer) < 2000) {
-                        memset(txBuf, 0, sizeof(txBuf));
-                        if ((request < 0xca) ||
-                            (request > 0xce)
-                        ) request = 0xca;
+  const bool sender_or_buddy =
+      (type == PACKET_BUDDY && size == BUDDY_PACKET_LENGTH) || (type == PACKET_SENDER && size == SENDER_PACKET_LENGTH);
+  // A lower LQI is a cleaner signal, so the closest installation wins when a neighbour's is in range
+  if (sender_or_buddy && lqi < this->address_lqi_) {
+    this->address_lqi_ = lqi;
+    this->address_[0] = packet[0];
+    this->address_[1] = packet[1];
+    this->address_valid_ = true;
+    ESP_LOGI(TAG, "Using address %02X%02X", packet[0], packet[1]);
+  }
 
-                        txBuf[1] = address[0]; //payload
-                        txBuf[2] = address[1];
-                        txBuf[3] = 0x21;
-                        txBuf[4] = 0x8;
-                        txBuf[5] = 0x92;
-                        txBuf[6] = 0x7;
-                        txBuf[9] = 0x24;
-                        txBuf[11] = 0xa0;
-                        txBuf[12] = 0xa0;
-                        txBuf[13] = request; // this is the request
-                        txBuf[15] = 0xa0;
-                        txBuf[16] = 0xa0;
-                        txBuf[17] = 0xc8;
+  if (type == PACKET_IBOOST || sender_or_buddy)
+    this->add_tuning_sample_(freq_offset);
 
-                        if (boostRequest) {
-                            txBuf[4] = 0x18; // set boost time
-                            txBuf[18] = boostTime;
-                            boostRequest = false;
-                        }
-                        radio.strobe(CC1101_SIDLE);
-                        radio.writeRegister(CC1101_TXFIFO, 0x1d); // this is the packet length
+  if (type == PACKET_IBOOST) {
+    this->handle_iboost_(packet);
+  } else if (type == PACKET_SENDER && size == SENDER_PACKET_LENGTH) {
+    this->handle_sender_(packet);
+  }
+}
 
-                        radio.writeBurstRegister(CC1101_TXFIFO, txBuf + 1, 29); // write the data to the TX FIFO
-                        radio.strobe(CC1101_STX);
-                        delay(5);
-                        radio.strobe(CC1101_SWOR);
-                        delay(5);
-                        radio.strobe(CC1101_SFRX);
-                        radio.strobe(CC1101_SIDLE);
-                        radio.strobe(CC1101_SRX);
-                        Serial.println("Sending request");
-                        request++;
-                        pingTimer = millis();
-                        return;
-                    }
-                }
-            }
+void IBoost::handle_iboost_(const std::vector<uint8_t> &packet) {
+  if (packet.size() < IBOOST_MIN_LENGTH) {
+    ESP_LOGW(TAG, "iBoost packet too short: %u bytes", static_cast<unsigned>(packet.size()));
+    return;
+  }
+  const uint8_t *p = packet.data();
+  const int16_t heating = read_le16(&p[16]);
+  const int32_t import = read_le32(&p[18]);
+  const int32_t saved = read_le32(&p[25]);
+  const bool water_heating = p[6] == 0;
+  const bool cylinder_hot = p[7] != 0;
+  const bool overheat = p[13] != 0;
+  const uint8_t boost_remaining = p[5];
+  const uint8_t saved_kind = p[24];
 
-            switch (rxState) {
-            case RXSTATE_WAIT_FOR_PACKET:
+  ESP_LOGD(TAG, "Heating %d W, import %ld, saved 0x%02X = %ld, boost %u min", heating, static_cast<long>(import),
+           saved_kind, static_cast<long>(saved), boost_remaining);
 
-                // Receive part. if GDO0 is connected with D1 you can use it to detect incoming packets
-                //if (digitalRead(D1)) {
+#ifdef USE_TEXT_SENSOR
+  if (this->heating_mode_text_sensor_ != nullptr) {
+    const char *mode;
+    if (overheat) {
+      mode = "Overheat. Check Vents";
+    } else if (cylinder_hot) {
+      mode = "Water Tank HOT";
+    } else if (boost_remaining > 0) {
+      mode = "Manual Boost ON";
+    } else if (water_heating) {
+      mode = "Heating by Solar";
+    } else {
+      mode = "Water Heating OFF";
+    }
+    this->heating_mode_text_sensor_->publish_state(mode);
+  }
+#endif
 
-                pkt_size = radio.getPacket(packet);
-                if (pkt_size > 0 && radio.crcok()) { // We have a valid packet with some data
-                    rxTimer = millis();
-                    rxLQI = radio.getLQI();
-                    {
-                        const char *pkt_type = (packet[2] == PACKET_BUDDY) ? "Buddy" :
-                                               (packet[2] == PACKET_IBOOST) ? "iBoost" :
-                                               (packet[2] == PACKET_SENDER) ? "Sender" : "Unknown";
-                        ESP_LOGD(TAG, "Got packet from %s, Address=0x%02x%02x, len=%d, Signal=%d, LQI=%d",
-                                 pkt_type, packet[0], packet[1], pkt_size, radio.getRSSIdbm(), rxLQI);
-                    }
-                    if (signal_lqi) signal_lqi->publish_state(rxLQI);
-                    if ((packet[2] == PACKET_BUDDY && pkt_size == 29) // buddy request
-                        ||
-                        (packet[2] == PACKET_SENDER && pkt_size == 44) // sender packet
-                    ) {
-                        if (rxLQI < addressLQI) { // is the signal stronger than the previous/none
-                            addressLQI = rxLQI;
-                            address[0] = packet[0]; // save the address of the packet	0x1c7b; //
-                            address[1] = packet[1];
-                            addressValid = true;
-                            ESP_LOGD(TAG, "Updated the address to: %02x,%02x", address[0], address[1]);
-                        }
-                    }
-                    ledTimer = millis();
-                    rxState = RXSTATE_PROCESS_PACKET;
-                }
-                break;
+#ifdef USE_SENSOR
+  if (this->heating_import_sensor_ != nullptr)
+    this->heating_import_sensor_->publish_state(import / 360);
+  if (this->heating_power_sensor_ != nullptr)
+    this->heating_power_sensor_->publish_state(heating);
+  if (this->heating_boost_time_sensor_ != nullptr)
+    this->heating_boost_time_sensor_->publish_state(boost_remaining);
 
-            case RXSTATE_PROCESS_PACKET:
-                Serial.println("Processing Packet");
-                if (packet[2] == PACKET_IBOOST) {
-                    heating = ( * (short * ) & packet[16]);
-                    p1 = ( * (long * ) & packet[18]);
-                    p2 = ( * (long * ) & packet[25]); // this depends on the request
-                    if (packet[6])
-                        waterHeating = false;
-                    else
-                        waterHeating = true;
-                    if (packet[7])
-                        cylinderHot = true;
-                    else
-                        cylinderHot = false;
-                    if(packet[13]) // this indicates the iBoost unit is overheating
-                        overheat = true;
-                    else
-                        overheat = false;
-                    boostTime = packet[5]; // boost time remaining (minutes)
-                    //Serial.print("Heating=");
-                    //Serial.print(heating );
-                    Serial.print("P1=");
-                    Serial.print(p1);
-                    Serial.print(",Import=");
-                    Serial.print(p1 / 360);
-                    Serial.print(",P2=");
-                    Serial.print(p2);
-                    //Serial.print(",P3=");
-                    //Serial.print((* (signed long*) &packet[29]) );
-                    //Serial.print(" Power 4=");
-                    //Serial.print((* (signed long*) &packet[30]) );
-                    switch (packet[24]) {
-                    case SAVED_TODAY:
-                        today = p2;
-                        break;
+  // Today and yesterday can genuinely be zero; the longer totals only go to zero on a bad reply
+  switch (saved_kind) {
+    case SAVED_TODAY:
+      this->today_ = saved;
+      if (this->heating_today_sensor_ != nullptr)
+        this->heating_today_sensor_->publish_state(saved);
+      break;
+    case SAVED_YESTERDAY:
+      this->yesterday_ = saved;
+      if (this->heating_yesterday_sensor_ != nullptr)
+        this->heating_yesterday_sensor_->publish_state(saved);
+      break;
+    case SAVED_LAST_7:
+      if (saved > 0) {
+        this->last_7_ = saved;
+        if (this->heating_last_7_sensor_ != nullptr)
+          this->heating_last_7_sensor_->publish_state(saved);
+      }
+      break;
+    case SAVED_LAST_28:
+      if (saved > 0) {
+        this->last_28_ = saved;
+        if (this->heating_last_28_sensor_ != nullptr)
+          this->heating_last_28_sensor_->publish_state(saved);
+      }
+      break;
+    case SAVED_TOTAL:
+      if (saved > 0) {
+        this->total_ = saved;
+        if (this->heating_last_gt_sensor_ != nullptr)
+          this->heating_last_gt_sensor_->publish_state(saved);
+      }
+      break;
+    default:
+      break;
+  }
+#endif
+}
 
-                    case SAVED_YESTERDAY:
-                        yesterday = p2;
-                        break;
+void IBoost::handle_sender_(const std::vector<uint8_t> &packet) {
+  const bool battery_low = (packet[3] & SENDER_FLAG_BATTERY_LOW) != 0;
+  if (!this->have_battery_state_ || battery_low != this->battery_low_) {
+    this->battery_low_ = battery_low;
+    this->have_battery_state_ = true;
+#ifdef USE_TEXT_SENSOR
+    if (this->heating_warn_text_sensor_ != nullptr)
+      this->heating_warn_text_sensor_->publish_state(battery_low ? "Sender Battery LOW" : "");
+#endif
+  }
 
-                    case SAVED_LAST_7:
-                        last7 = p2;
-                        break;
-                    case SAVED_LAST_28:
-                        last28 = p2;
-                        break;
-                    case SAVED_TOTAL:
-                        total = p2;
-                        break;
-                    }
-                    if(overheat)
-                        Serial.print(",Overheat Check Vents");
-                    else if (cylinderHot)
-                        Serial.print(",Water Tank HOT");
-                    else if (boostTime > 0)
-                        Serial.print(",Manual Boost ON");
-                    else if (waterHeating) {
-                        Serial.print(",Heating by Solar=");
-                        Serial.print(heating);
-                    } else
-                        Serial.print(",Water Heating OFF");
-                    if (batteryLow)
-                        Serial.print(",Warn=Sender Battery LOW");
-                    else
-                        Serial.print(",Warn=");
-                    Serial.print(",Today=");
-                    Serial.print(today);
-                    Serial.print(",Yesterday=");
-                    Serial.print(yesterday);
-                    Serial.print(",Last 7 Days=");
-                    Serial.print(last7);
-                    Serial.print(",Last 28 Days=");
-                    Serial.print(last28);
-                    Serial.print(",Total=");
-                    Serial.print(total);
-                    Serial.print(",Boost Time=");
-                    Serial.println(boostTime);
-                    rxState = RXSTATE_PUBLISH_RESULTS; // publish the new values
-                    break;
+  if (!this->inhibit_)
+    return;
+  // The iBoost acts on the most recent sender reading, so an echo with the same address and no
+  // current samples makes it see zero export and stop diverting. The battery flag is kept so the
+  // iBoost still knows the sender's health.
+  memset(this->inhibit_packet_, 0, sizeof(this->inhibit_packet_));
+  this->inhibit_packet_[0] = packet[0];
+  this->inhibit_packet_[1] = packet[1];
+  this->inhibit_packet_[2] = PACKET_SENDER;
+  this->inhibit_packet_[3] = packet[3] & SENDER_FLAG_BATTERY_LOW;
+  // Sent from loop() rather than here, because this runs inside the radio's own receive handling
+  this->inhibit_pending_ = true;
+}
 
-                } else if (packet[2] == PACKET_SENDER) { // sender packet
-                    // Battery low flag is bit 1 of SENDER packet byte[3]
-                    static const uint8_t SENDER_FLAG_BATTERY_LOW = 0x02;
+void IBoost::add_tuning_sample_(float offset) {
+  if (!this->auto_tune_ || !std::isfinite(offset))
+    return;
+  this->offset_sum_ += offset;
+  if (++this->offset_count_ < TUNE_SAMPLES)
+    return;
+  const float mean = this->offset_sum_ / this->offset_count_;
+  this->offset_sum_ = 0;
+  this->offset_count_ = 0;
+  if (std::fabs(mean) < TUNE_DEADBAND_HZ)
+    return;
 
-                    batteryLow = (packet[3] & SENDER_FLAG_BATTERY_LOW) != 0;
+  const float correction =
+      clamp(this->correction_ + mean, -TUNE_MAX_CORRECTION_HZ, TUNE_MAX_CORRECTION_HZ);
+  if (correction == this->correction_) {
+    ESP_LOGW(TAG, "Frequency offset of %.0f Hz is beyond the tuning limit of %.0f Hz", mean,
+             TUNE_MAX_CORRECTION_HZ);
+    return;
+  }
+  ESP_LOGI(TAG, "Average offset %.0f Hz, correction now %.0f Hz", mean, correction);
+  this->correction_ = correction;
+  this->pref_.save(&this->correction_);
+  // Retuning goes through idle, which must not happen inside the radio's receive handling
+  this->correction_pending_ = true;
+}
 
-                    // Inhibit override: race the iBoost main unit by transmitting
-                    // an identical-address SENDER packet with all-zero ADC sample
-                    // bytes. The iBoost takes the most recent SENDER reading, so
-                    // this drops perceived meter current to ~0 and stops diversion
-                    // for as long as inhibit is held on. Battery-low flag is
-                    // preserved so the receiver still sees sender health
-                    // unchanged.
-                    if (inhibitActive) {
-                        memset(txBuf, 0, sizeof(txBuf));
-                        txBuf[1] = packet[0];
-                        txBuf[2] = packet[1];
-                        txBuf[3] = PACKET_SENDER;
-                        txBuf[4] = packet[3] & SENDER_FLAG_BATTERY_LOW;
-                        // txBuf[5..44] left at zero (no current samples)
-                        radio.strobe(CC1101_SIDLE);
-                        radio.writeRegister(CC1101_TXFIFO, 0x2c); // length 44
-                        radio.writeBurstRegister(CC1101_TXFIFO, txBuf + 1, 44);
-                        radio.strobe(CC1101_STX);
-                        delay(5);
-                        radio.strobe(CC1101_SWOR);
-                        delay(5);
-                        radio.strobe(CC1101_SFRX);
-                        radio.strobe(CC1101_SIDLE);
-                        radio.strobe(CC1101_SRX);
-                    }
-                }
-                rxState = RXSTATE_WAIT_FOR_PACKET; // no update so wait for a new packet
-                break;
+void IBoost::apply_frequency_() {
+  this->radio_->set_frequency(this->frequency_ + this->correction_);
+#ifdef USE_SENSOR
+  if (this->frequency_correction_sensor_ != nullptr)
+    this->frequency_correction_sensor_->publish_state(this->correction_);
+#endif
+}
 
-            case RXSTATE_PUBLISH_RESULTS:
-                Serial.println("Publishing results");
-                if (heating_mode -> has_state()) {
-                    if(overheat)
-                        heating_mode -> publish_state("Overheat. Check Vents");
-                    else if (cylinderHot)
-                        heating_mode -> publish_state("Water Tank HOT");
-                    else if (boostTime > 0)
-                        heating_mode -> publish_state("Manual Boost ON");
-                    else if (waterHeating)
-                        heating_mode -> publish_state("Heating by Solar");
-                    else
-                        heating_mode -> publish_state("Water Heating OFF");
-                }
-                heating_import -> publish_state(p1 / 360);
-                heating_power -> publish_state(heating);
-                switch (packet[24]) {
-                case SAVED_TODAY:
-                    heating_today -> publish_state(today);
-                    break;
-                case SAVED_YESTERDAY:
-                    heating_yesterday -> publish_state(yesterday);
-                    break;
-                case SAVED_LAST_7:
-                    if (last7 > 0) {
-                        heating_last_7 -> publish_state(last7);
-                    }
-                    break;
-                case SAVED_LAST_28:
-                    if (last28 > 0) {
-                        heating_last_28 -> publish_state(last28);
-                    }
-                    break;
-                case SAVED_TOTAL:
-                    if (total > 0) {
-                        heating_last_gt -> publish_state(total);
-                    }
-                    break;
-                }
-                heating_boost_time -> publish_state(boostTime);
+#ifdef USE_NUMBER
+void BoostTimeNumber::setup() {
+  float value;
+  this->pref_ = this->make_entity_preference<float>();
+  if (!this->pref_.load(&value) || !std::isfinite(value))
+    value = this->initial_value_;
+  this->parent_->set_boost_minutes(static_cast<uint8_t>(value));
+  this->publish_state(value);
+}
 
-                rxState = RXSTATE_WAIT_FOR_PACKET;
-                break;
+void BoostTimeNumber::control(float value) {
+  this->parent_->set_boost_minutes(static_cast<uint8_t>(value));
+  this->publish_state(value);
+  this->pref_.save(&value);
+}
+#endif
 
-            default:
-                rxState = RXSTATE_WAIT_FOR_PACKET;
-            }
-
-        }
-
-    } // namespace iboost
-} // namespace esphome
+}  // namespace esphome::iboost

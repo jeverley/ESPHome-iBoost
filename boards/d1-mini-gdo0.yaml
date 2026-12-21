@@ -1,0 +1,51 @@
+# Original Wemos D1 mini build, for builds that also have the CC1101's GDO0 wired to D1.
+# Builds without that wire need it added, or must stay on v1 for now (see the README).
+#
+# CC1101   D1 mini
+# VCC      3V3
+# GND      GND
+# SCK      D5
+# MOSI     D7
+# MISO     D6 (the link to D2 from v1 can stay, it is unused)
+# CSN      D8
+# GDO0     D1
+
+substitutions:
+  name: iboost
+  friendly_name: iBoost
+  clk_pin: D5
+  mosi_pin: D7
+  miso_pin: D6
+  cs_pin: D8
+  gdo0_pin: D1
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp8266:
+  board: d1_mini
+
+external_components:
+  - source: github://jeverley/esphome-iboost@main
+    components: [iboost]
+
+packages:
+  iboost: !include ../common/iboost.yaml
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+
+captive_portal:
