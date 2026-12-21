@@ -21,7 +21,7 @@ esp32:
     type: esp-idf
 
 external_components:
-  - source: github://jeverley/esphome-iboost@main
+  - source: github://jeverley/ESPHome-iBoost@main
     components: [iboost]
 
 packages:
