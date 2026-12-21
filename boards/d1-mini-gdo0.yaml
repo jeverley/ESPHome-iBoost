@@ -1,12 +1,12 @@
 # Original Wemos D1 mini build, for builds that also have the CC1101's GDO0 wired to D1.
-# Builds without that wire need it added, or must stay on v1 for now (see the README).
+# Builds without that wire need it added, or can keep using JNSwanson/ESP-Home-iBoost.
 #
 # CC1101   D1 mini
 # VCC      3V3
 # GND      GND
 # SCK      D5
 # MOSI     D7
-# MISO     D6 (the link to D2 from v1 can stay, it is unused)
+# MISO     D6 (an existing link to D2 can stay, it is unused)
 # CSN      D8
 # GDO0     D1
 

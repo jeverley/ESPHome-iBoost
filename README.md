@@ -1,10 +1,8 @@
 # ESPHome iBoost
 
-[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/jeremys)
-
 Monitor and control a Marlec iBoost+ solar immersion controller from Home Assistant, using an ESP32 or ESP8266 with an 868 MHz CC1101 radio.
 
-This is version 2. It uses the CC1101 component built into ESPHome (2026.12 or later) in place of the bundled Arduino driver, so it runs on any ESP32 with the ESP-IDF framework as well as on the ESP8266. Version 1 is kept under the `v1` tag; see [Staying on version 1](#staying-on-version-1).
+It uses the CC1101 component built into ESPHome (2026.12 or later), so it runs on any ESP32 with the ESP-IDF framework as well as on the ESP8266. It grew out of [ESP-Home-iBoost](https://github.com/JNSwanson/ESP-Home-iBoost), which remains the home of the original D1 mini build.
 
 ## What you get
 
@@ -36,9 +34,7 @@ Each supported board has a ready-made config in `boards/`:
 
 ### Original D1 mini builds
 
-The original build left GDO0 unconnected, because the v1 firmware asked the radio for packets over SPI instead. ESPHome's driver waits for GDO0, so a D1 mini build needs one extra wire from the CC1101's GDO0 to D1 to run version 2. The existing link between MISO and D2 can stay; it is not used.
-
-A software way to avoid the extra wire, using the MISO pin's second job as a signal pin, is being looked at. Until then, builds without the wire can stay on version 1.
+The original ESP-Home-iBoost build leaves GDO0 unconnected, because its firmware asks the radio for packets over SPI. ESPHome's driver waits for GDO0, so a D1 mini build needs one extra wire from the CC1101's GDO0 to D1 to use this project. The existing link between MISO and D2 can stay; it is not used. Builds without the wire keep working with [ESP-Home-iBoost](https://github.com/JNSwanson/ESP-Home-iBoost).
 
 ## Installing
 
@@ -66,33 +62,16 @@ When debug logging is on, each packet is logged with its source, which is the th
 - 21: iBoost Buddy sending a request
 - 22: iBoost main unit sending its readings
 
-## Changes from version 1
+## Coming from ESP-Home-iBoost
 
-- **Radio driver.** ESPHome's built-in `cc1101` component replaces the bundled Arduino driver, so pins are set in YAML and ESP-IDF boards work.
-- **Entities.** The boost buttons, boost time and inhibit switch are part of the component, so no lambdas are needed in YAML. The sensors are split into `sensor`, `text_sensor`, `button`, `number` and `switch` platforms under a top-level `iboost:` hub.
-- **Energy sensors.** Values are no longer published as 0 at start up, which could upset Home Assistant's energy statistics. Yesterday and the rolling 7 and 28 day figures no longer claim to be increasing totals, because they go down as well as up.
-- **Tuning.** Automatic tuning replaces manual frequency edits.
-- **Diagnostics.** New signal strength, frequency offset and frequency correction sensors.
-
-### Moving from version 1
-
-1. Wire GDO0 if your board does not have it (see [Original D1 mini builds](#original-d1-mini-builds)).
-2. Replace your config with the one for your board from `boards/`.
-3. Entity IDs follow the new names, so update any dashboards or automations that used the old ones.
-
-## Staying on version 1
-
-Pin the old code by adding `ref: v1` to `external_components` in your existing config:
-
-```yaml
-external_components:
-  - source:
-      type: git
-      url: https://github.com/jeverley/esphome-iboost
-      ref: v1
-    components: [cc1101, iboost]
-```
+- **Radio driver.** ESPHome's built-in `cc1101` component replaces the bundled Arduino driver, so pins are set in YAML and ESP-IDF boards work. GDO0 must be wired (see [Original D1 mini builds](#original-d1-mini-builds)).
+- **Configuration.** Use the config for your board from `boards/` in place of `iBoost.yaml`. The boost buttons, boost time and inhibit switch are part of the component, so no lambdas are needed.
+- **Entities.** The device and its entities are new to Home Assistant, so update any dashboards or automations to use them.
+- **Energy sensors.** Values are no longer published as 0 at start up, which could upset Home Assistant's energy statistics. Yesterday and the rolling 7 and 28 day figures are not marked as increasing totals, because they go down as well as up.
+- **Tuning and diagnostics.** Automatic tuning replaces manual frequency edits, with new signal strength, frequency offset and frequency correction sensors.
 
 ## Credits
 
 Based on [ESP-Home-iBoost](https://github.com/JNSwanson/ESP-Home-iBoost) by JNSwanson and its contributors, which decoded the iBoost protocol.
+
+[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/jeremys)
